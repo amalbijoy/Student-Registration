@@ -1,0 +1,20 @@
+# Student Registration
+
+A Streamlit form for a database lab. Search by roll number, insert, update or delete a record, view all records or clear the form. The app uses Supabase for storage.
+
+## Local setup
+
+Use a dedicated test project and fictional data. The app has no login screen. Restrict database access with policies appropriate for your test environment before using it.
+
+1. Use Python 3.12 and install the dependencies with `python -m pip install -r requirements.txt`.
+2. Create a `students` table in your Supabase test database. Use text columns named `rollno` (primary key), `name`, `dept`, `contact_no` and `mailid`.
+3. Copy [the example](.streamlit/secrets.toml.example) to `.streamlit/secrets.toml` and set the project URL and publishable or anonymous key. Alternatively, set the `SUPABASE_URL` and `SUPABASE_KEY` environment variables. Keep credentials out of Git.
+4. Start the app from the project root with `python -m streamlit run student_registration.py`.
+
+## Tests
+
+Run `python -m unittest discover -s tests -v`. The tests use Streamlit's app testing interface with a simulated Supabase client. They require no live database or credentials.
+
+## License
+
+[GNU General Public License v3.0](LICENSE)
