@@ -1,32 +1,12 @@
 import os
+import re
+import unicodedata
+
 import streamlit as st
 from supabase import create_client
 
 # ---------------- Page Config ----------------
 st.set_page_config(page_title="Student Registration", layout="wide")
-
-# ---------------- Supabase Connection ----------------
-# Load credentials from .streamlit/secrets.toml or environment variables.
-def get_secret(key: str) -> str:
-    try:
-        value = st.secrets.get(key)
-        if value:
-            return str(value).strip()
-    except Exception:
-        pass
-    return os.environ.get(key, "").strip()
-
-SUPABASE_URL = get_secret("SUPABASE_URL")
-SUPABASE_KEY = get_secret("SUPABASE_KEY")
-
-if not SUPABASE_URL or not SUPABASE_KEY:
-    st.error(
-        "Missing Supabase configuration. Please set SUPABASE_URL and SUPABASE_KEY "
-        "in .streamlit/secrets.toml (see .streamlit/secrets.toml.example) or as environment variables."
-    )
-    st.stop()
-
-supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
 
 # ---------------- Constants ----------------
 DEPARTMENTS = [
@@ -38,6 +18,226 @@ DEPARTMENTS = [
     "CE",
     "IT",
 ]
+
+ROLLNO_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9/_.-]{0,49}")
+CONTACT_ALLOWED_PATTERN = re.compile(r"\+?[\d\s()-]+")
+EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
+TLD_PATTERN = re.compile(r"[A-Za-z]{2,}")
+
+
+# ---------------- Helpers ----------------
+def get_secret(key: str) -> str:
+    try:
+        value = st.secrets.get(key)
+        if value is not None:
+            stripped = str(value).strip()
+            if stripped:
+                return stripped
+    except Exception:
+        pass
+    return os.environ.get(key, "").strip()
+
+
+@st.cache_resource
+def get_supabase_client(url: str, key: str):
+    return create_client(url, key)
+
+
+def to_field_str(value) -> str:
+    return "" if value is None else str(value)
+
+
+def validate_rollno(rollno: str) -> str | None:
+    if not rollno:
+        return "Please enter Roll No."
+    if not ROLLNO_PATTERN.fullmatch(rollno):
+        return (
+            "Roll No must be 1–50 characters using letters, numbers, "
+            "'/', '_', '.', or '-'."
+        )
+    return None
+
+
+def validate_name(name: str) -> str | None:
+    if not name:
+        return "Please enter Name."
+    if len(name) > 100:
+        return "Name must be 100 characters or fewer."
+    if not unicodedata.category(name[0]).startswith("L") or any(
+        not (unicodedata.category(ch)[0] in ("L", "M") or ch in " .'-")
+        for ch in name
+    ):
+        return (
+            "Name must be 1–100 characters starting with a letter and using "
+            "only letters, spaces, periods, apostrophes, or hyphens."
+        )
+    return None
+
+
+def validate_contact_no(contact_no: str) -> str | None:
+    if not contact_no:
+        return "Please enter Contact Number."
+    digits = re.sub(r"\D", "", contact_no)
+    if not CONTACT_ALLOWED_PATTERN.fullmatch(contact_no) or not (7 <= len(digits) <= 15):
+        return (
+            "Please enter a valid Contact Number "
+            "(7–15 digits, optionally starting with '+')."
+        )
+    return None
+
+
+def validate_email(mailid: str) -> str | None:
+    if not mailid:
+        return "Please enter Email."
+    if len(mailid) > 254 or not EMAIL_PATTERN.fullmatch(mailid):
+        return "Please enter a valid email address (e.g., student@example.com)."
+    local_part, domain = mailid.rsplit("@", 1)
+    labels = domain.split(".")
+    if (
+        len(local_part) > 64
+        or local_part.startswith(".")
+        or local_part.endswith(".")
+        or ".." in local_part
+        or any(
+            not label or len(label) > 63 or label.startswith("-") or label.endswith("-")
+            for label in labels
+        )
+        or not TLD_PATTERN.fullmatch(labels[-1])
+    ):
+        return "Please enter a valid email address (e.g., student@example.com)."
+    return None
+
+
+def validate_student_fields(
+    rollno: str,
+    name: str,
+    dept: str,
+    contact_no: str,
+    mailid: str,
+    allowed_departments: list[str],
+    *,
+    require_valid_rollno: bool = True,
+) -> list[str]:
+    if require_valid_rollno:
+        if not all([rollno, name, dept, contact_no, mailid]):
+            return ["Please fill all fields."]
+    else:
+        if not rollno:
+            return ["Please enter Roll No."]
+        if not all([name, dept, contact_no, mailid]):
+            return ["Please fill all fields."]
+
+    errors = []
+    if require_valid_rollno:
+        rollno_error = validate_rollno(rollno)
+        if rollno_error:
+            errors.append(rollno_error)
+
+    name_error = validate_name(name)
+    if name_error:
+        errors.append(name_error)
+
+    if dept not in allowed_departments:
+        errors.append("Please select a valid department.")
+
+    contact_error = validate_contact_no(contact_no)
+    if contact_error:
+        errors.append(contact_error)
+
+    email_error = validate_email(mailid)
+    if email_error:
+        errors.append(email_error)
+
+    return errors
+
+
+def format_validation_warning(errors: list[str]) -> str:
+    if len(errors) == 1:
+        return errors[0]
+    return "Please fix the following issues:\n" + "\n".join(f"- {e}" for e in errors)
+
+
+def clear_fields():
+    st.session_state.rollno = ""
+    st.session_state.name = ""
+    st.session_state.dept = DEPARTMENTS[0]
+    st.session_state.contact_no = ""
+    st.session_state.mailid = ""
+    st.session_state.pop("confirm_delete_rollno", None)
+
+
+def cancel_delete():
+    st.session_state.pop("confirm_delete_rollno", None)
+    st.session_state["_flash_message"] = ("info", "Deletion cancelled.")
+
+
+def confirm_delete(client, rollno: str):
+    pending_rollno = st.session_state.pop("confirm_delete_rollno", None)
+    if pending_rollno != rollno or st.session_state.rollno.strip() != rollno:
+        st.session_state["_flash_message"] = (
+            "info",
+            "Deletion cancelled because Roll No changed.",
+        )
+        return
+    try:
+        response = (
+            client.table("students")
+            .delete()
+            .eq("rollno", rollno)
+            .execute()
+        )
+        if response.data:
+            queue_field_updates(
+                {
+                    "rollno": "",
+                    "name": "",
+                    "dept": DEPARTMENTS[0],
+                    "contact_no": "",
+                    "mailid": "",
+                },
+                level="success",
+                message="Student deleted.",
+            )
+        else:
+            st.session_state["_flash_message"] = (
+                "error",
+                "Roll Number not found.",
+            )
+    except Exception as e:
+        st.session_state["_flash_message"] = ("error", f"Delete failed: {e}")
+
+
+def queue_field_updates(
+    fields: dict,
+    level: str | None = None,
+    message: str | None = None,
+):
+    st.session_state["_pending_fields"] = fields
+    if level and message:
+        st.session_state["_flash_message"] = (level, message)
+
+
+def render_feedback(level: str, message: str):
+    getattr(st, level, st.info)(message)
+
+
+# ---------------- Supabase Connection ----------------
+# Load credentials from .streamlit/secrets.toml or environment variables.
+SUPABASE_URL = get_secret("SUPABASE_URL")
+SUPABASE_KEY = get_secret("SUPABASE_KEY")
+
+if not SUPABASE_URL or not SUPABASE_KEY:
+    st.error(
+        "Missing Supabase configuration. Please set SUPABASE_URL and SUPABASE_KEY "
+        "in .streamlit/secrets.toml (see .streamlit/secrets.toml.example) or as environment variables."
+    )
+    st.stop()
+
+try:
+    supabase = get_supabase_client(SUPABASE_URL, SUPABASE_KEY)
+except Exception as e:
+    st.error(f"Failed to initialize Supabase client: {e}")
+    st.stop()
 
 # ---------------- Session State Defaults ----------------
 st.session_state.setdefault("rollno", "")
@@ -52,41 +252,34 @@ if pending_fields:
     for field_key, field_val in pending_fields.items():
         st.session_state[field_key] = field_val
 
-def clear_fields():
-    st.session_state.rollno = ""
-    st.session_state.name = ""
-    st.session_state.dept = DEPARTMENTS[0]
-    st.session_state.contact_no = ""
-    st.session_state.mailid = ""
-
-def queue_field_updates(fields: dict, level: str = None, message: str = None):
-    st.session_state["_pending_fields"] = fields
-    if level and message:
-        st.session_state["_flash_message"] = (level, message)
+# Preserve non-standard department values loaded from the database
+current_dept = to_field_str(st.session_state.dept).strip()
+dept_options = list(DEPARTMENTS)
+if current_dept and current_dept not in dept_options:
+    dept_options.append(current_dept)
 
 # ---------------- UI ----------------
 st.title("DBMS-B1 Student Registration Form")
 
-flash_message = st.session_state.pop("_flash_message", None)
-if flash_message:
-    flash_level, flash_text = flash_message
-    getattr(st, flash_level, st.info)(flash_text)
-
 st.text_input("Roll No", key="rollno")
 st.text_input("Name", key="name")
-st.selectbox("Department", DEPARTMENTS, key="dept")
+st.selectbox("Department", dept_options, key="dept")
 st.text_input("Contact Number", key="contact_no")
 st.text_input("Email", key="mailid")
 
 # ---------------- Buttons ----------------
+feedback: tuple[str, str] | None = None
+view_records: list[dict] | None = None
+
 col1, col2, col3, col4, col5, col6 = st.columns(6)
 
 # Search
 with col1:
     if st.button("Search"):
+        st.session_state.pop("confirm_delete_rollno", None)
         rollno = st.session_state.rollno.strip()
         if not rollno:
-            st.warning("Please enter Roll No.")
+            feedback = ("warning", "Please enter Roll No.")
         else:
             found_student = None
             try:
@@ -99,40 +292,65 @@ with col1:
                 if response.data:
                     found_student = response.data[0]
                 else:
-                    st.error("Student not found.")
+                    feedback = ("error", "Student not found.")
             except Exception as e:
-                st.error(f"Search failed: {e}")
+                feedback = ("error", f"Search failed: {e}")
 
             if found_student is not None:
-                dept = (found_student.get("dept") or "").strip()
-                if dept not in DEPARTMENTS:
+                raw_dept = to_field_str(found_student.get("dept")).strip()
+                if raw_dept:
+                    dept = raw_dept
+                    if raw_dept not in DEPARTMENTS:
+                        level = "warning"
+                        message = (
+                            f"Student found. Department '{raw_dept}' is not in the "
+                            "standard list and was preserved."
+                        )
+                    else:
+                        level = "success"
+                        message = "Student found."
+                else:
                     dept = DEPARTMENTS[0]
+                    level = "warning"
+                    message = (
+                        "Student found. Department was empty in the database and "
+                        f"defaulted to '{DEPARTMENTS[0]}'."
+                    )
+
                 queue_field_updates(
                     {
                         "rollno": rollno,
-                        "name": found_student.get("name") or "",
+                        "name": to_field_str(found_student.get("name")),
                         "dept": dept,
-                        "contact_no": found_student.get("contact_no") or "",
-                        "mailid": found_student.get("mailid") or "",
+                        "contact_no": to_field_str(found_student.get("contact_no")),
+                        "mailid": to_field_str(found_student.get("mailid")),
                     },
-                    level="success",
-                    message="Student found.",
+                    level=level,
+                    message=message,
                 )
                 st.rerun()
 
 # Insert
 with col2:
     if st.button("Insert"):
+        st.session_state.pop("confirm_delete_rollno", None)
         rollno = st.session_state.rollno.strip()
         name = st.session_state.name.strip()
-        dept = (st.session_state.dept or "").strip()
+        dept = to_field_str(st.session_state.dept).strip()
         contact_no = st.session_state.contact_no.strip()
         mailid = st.session_state.mailid.strip()
 
-        if not all([rollno, name, dept, contact_no, mailid]):
-            st.warning("Please fill all fields.")
-        elif dept not in DEPARTMENTS:
-            st.warning("Please select a valid department.")
+        errors = validate_student_fields(
+            rollno,
+            name,
+            dept,
+            contact_no,
+            mailid,
+            DEPARTMENTS,
+            require_valid_rollno=True,
+        )
+        if errors:
+            feedback = ("warning", format_validation_warning(errors))
         else:
             data = {
                 "rollno": rollno,
@@ -144,25 +362,34 @@ with col2:
 
             try:
                 supabase.table("students").insert(data).execute()
-                st.success("Student inserted successfully.")
+                feedback = ("success", "Student inserted successfully.")
             except Exception as e:
-                st.error(f"Insert failed: {e}")
+                if getattr(e, "code", None) == "23505":
+                    feedback = ("error", "A student with this Roll No already exists.")
+                else:
+                    feedback = ("error", f"Insert failed: {e}")
 
 # Update
 with col3:
     if st.button("Update"):
+        st.session_state.pop("confirm_delete_rollno", None)
         rollno = st.session_state.rollno.strip()
         name = st.session_state.name.strip()
-        dept = (st.session_state.dept or "").strip()
+        dept = to_field_str(st.session_state.dept).strip()
         contact_no = st.session_state.contact_no.strip()
         mailid = st.session_state.mailid.strip()
 
-        if not rollno:
-            st.warning("Please enter Roll No.")
-        elif not all([name, dept, contact_no, mailid]):
-            st.warning("Please fill all fields.")
-        elif dept not in DEPARTMENTS:
-            st.warning("Please select a valid department.")
+        errors = validate_student_fields(
+            rollno,
+            name,
+            dept,
+            contact_no,
+            mailid,
+            dept_options,
+            require_valid_rollno=False,
+        )
+        if errors:
+            feedback = ("warning", format_validation_warning(errors))
         else:
             data = {
                 "name": name,
@@ -180,52 +407,26 @@ with col3:
                 )
 
                 if response.data:
-                    st.success("Student updated successfully.")
+                    feedback = ("success", "Student updated successfully.")
                 else:
-                    st.error("Roll Number not found.")
+                    feedback = ("error", "Roll Number not found.")
             except Exception as e:
-                st.error(f"Update failed: {e}")
+                feedback = ("error", f"Update failed: {e}")
 
-# Delete
+# Delete (step 1: request confirmation)
 with col4:
     if st.button("Delete"):
         rollno = st.session_state.rollno.strip()
         if not rollno:
-            st.warning("Please enter Roll No.")
+            st.session_state.pop("confirm_delete_rollno", None)
+            feedback = ("warning", "Please enter Roll No.")
         else:
-            deleted = False
-            try:
-                response = (
-                    supabase.table("students")
-                    .delete()
-                    .eq("rollno", rollno)
-                    .execute()
-                )
-
-                if response.data:
-                    deleted = True
-                else:
-                    st.error("Roll Number not found.")
-            except Exception as e:
-                st.error(f"Delete failed: {e}")
-
-            if deleted:
-                queue_field_updates(
-                    {
-                        "rollno": "",
-                        "name": "",
-                        "dept": DEPARTMENTS[0],
-                        "contact_no": "",
-                        "mailid": "",
-                    },
-                    level="success",
-                    message="Student deleted.",
-                )
-                st.rerun()
+            st.session_state["confirm_delete_rollno"] = rollno
 
 # View All
 with col5:
     if st.button("View All"):
+        st.session_state.pop("confirm_delete_rollno", None)
         try:
             response = (
                 supabase.table("students")
@@ -235,12 +436,45 @@ with col5:
             )
 
             if response.data:
-                st.dataframe(response.data, use_container_width=True)
+                view_records = response.data
             else:
-                st.warning("No records found.")
+                feedback = ("warning", "No records found.")
         except Exception as e:
-            st.error(f"View failed: {e}")
+            feedback = ("error", f"View failed: {e}")
 
 # Clear
 with col6:
     st.button("Clear", on_click=clear_fields)
+
+# ---------------- Full-width Confirmation, Feedback & Records ----------------
+current_rollno = st.session_state.rollno.strip()
+pending_delete = st.session_state.get("confirm_delete_rollno")
+if pending_delete and pending_delete != current_rollno:
+    st.session_state.pop("confirm_delete_rollno", None)
+    pending_delete = None
+
+# Delete (step 2: confirm or cancel)
+if pending_delete:
+    st.warning(
+        f"Confirm deletion of Roll No '{pending_delete}'? This action cannot be undone."
+    )
+    confirm_col, cancel_col, _ = st.columns([1, 1, 4])
+    with confirm_col:
+        st.button(
+            "Confirm Delete",
+            type="primary",
+            on_click=confirm_delete,
+            args=(supabase, pending_delete),
+        )
+    with cancel_col:
+        st.button("Cancel", on_click=cancel_delete)
+
+flash_message = st.session_state.pop("_flash_message", None)
+if feedback is None and flash_message:
+    feedback = flash_message
+if feedback:
+    render_feedback(*feedback)
+
+if view_records is not None:
+    st.caption(f"Showing {len(view_records)} record(s).")
+    st.dataframe(view_records, width="stretch", hide_index=True)

@@ -1,9 +1,12 @@
 import os
 import unittest
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import streamlit as st
+from postgrest.exceptions import APIError
 from streamlit.testing.v1 import AppTest
 
 APP = str(Path(__file__).resolve().parents[1] / "student_registration.py")
@@ -11,6 +14,8 @@ APP = str(Path(__file__).resolve().parents[1] / "student_registration.py")
 
 class RegistrationTests(unittest.TestCase):
     def setUp(self):
+        st.cache_resource.clear()
+        self.addCleanup(st.cache_resource.clear)
         client = patch("supabase.create_client")
         self.client = client.start()
         self.addCleanup(client.stop)
@@ -23,6 +28,32 @@ class RegistrationTests(unittest.TestCase):
         next(button for button in self.app.button if button.label == label).click().run()
         self.assertFalse(self.app.exception)
 
+    def fill_form(
+        self,
+        rollno="22CS001",
+        name="Alice O'Brien",
+        dept="CSE",
+        contact_no="+91 98765 43210",
+        mailid="alice@example.invalid",
+    ):
+        self.app.text_input(key="rollno").set_value(rollno)
+        self.app.text_input(key="name").set_value(name)
+        self.app.selectbox(key="dept").set_value(dept)
+        self.app.text_input(key="contact_no").set_value(contact_no)
+        self.app.text_input(key="mailid").set_value(mailid)
+
+    def button_bar_columns(self):
+        # The 6-column button bar is the first row of columns rendered in the app.
+        return self.app.columns[:6]
+
+    def assert_nothing_rendered_in_button_bar(self):
+        for col in self.button_bar_columns():
+            self.assertFalse(col.error)
+            self.assertFalse(col.warning)
+            self.assertFalse(col.success)
+            self.assertFalse(col.info)
+            self.assertFalse(col.dataframe)
+
     def test_missing_credentials_stop_before_connecting(self):
         self.app.secrets["SUPABASE_URL"] = ""
         with patch.dict(os.environ, {"SUPABASE_URL": ""}):
@@ -30,19 +61,289 @@ class RegistrationTests(unittest.TestCase):
         self.assertIn("Missing Supabase configuration", self.app.error[0].value)
         self.client.assert_not_called()
 
+    def test_whitespace_secret_falls_back_to_env(self):
+        self.app.secrets["SUPABASE_URL"] = "   "
+        with patch.dict(os.environ, {"SUPABASE_URL": "https://env.example.invalid"}):
+            self.app.run()
+        self.assertFalse(self.app.error)
+        self.client.assert_called_once_with(
+            "https://env.example.invalid", "test-placeholder"
+        )
+
+    def test_client_init_failure_stops_gracefully(self):
+        self.client.side_effect = ValueError("Invalid URL")
+        self.app.run()
+        self.assertIn("Failed to initialize Supabase client", self.app.error[0].value)
+        self.assertFalse(self.app.button)
+
+    def test_supabase_client_cached_across_reruns_and_keyed_by_credentials(self):
+        self.app.run()
+        self.click("Insert")
+        self.click("Clear")
+        self.client.assert_called_once_with("https://example.invalid", "test-placeholder")
+
+        self.app.secrets["SUPABASE_KEY"] = "rotated-placeholder"
+        self.app.run()
+        self.assertEqual(self.client.call_count, 2)
+        self.client.assert_called_with("https://example.invalid", "rotated-placeholder")
+
     def test_blank_insert_does_not_write(self):
         self.app.run()
         self.click("Insert")
         self.assertIn("fill all fields", self.app.warning[0].value)
+        self.assert_nothing_rendered_in_button_bar()
         self.table.insert.assert_not_called()
 
+    def test_insert_validation_rejects_invalid_fields(self):
+        self.app.run()
+        cases = [
+            (dict(rollno="BAD ROLL"), "Roll No must be"),
+            (dict(name="Alice123"), "Name must be"),
+            (dict(name="12345"), "Name must be"),
+            (dict(contact_no="12345"), "valid Contact Number"),
+            (dict(contact_no="98765abc10"), "valid Contact Number"),
+            (dict(contact_no="1234567890123456"), "valid Contact Number"),
+            (dict(mailid="not-an-email"), "valid email address"),
+            (dict(mailid="a..b@example.com"), "valid email address"),
+            (dict(mailid="a@b.c"), "valid email address"),
+            (dict(mailid="a@-example.com"), "valid email address"),
+        ]
+        for overrides, expected in cases:
+            with self.subTest(overrides=overrides):
+                self.fill_form(**overrides)
+                self.click("Insert")
+                self.assertIn(expected, self.app.warning[0].value)
+                self.assert_nothing_rendered_in_button_bar()
+        self.table.insert.assert_not_called()
+
+    def test_insert_valid_student_and_duplicate_key_error(self):
+        self.table.insert.return_value.execute.return_value = SimpleNamespace(data=[{}])
+        self.app.run()
+        self.fill_form(
+            rollno=" 24/CS-01 ",
+            name=" José O'Brien ",
+            dept="CSE (AI & ML)",
+            contact_no=" +91 98765 43210 ",
+            mailid=" jose.obrien+lab@example.invalid ",
+        )
+        self.click("Insert")
+        self.assertIn("Student inserted successfully", self.app.success[0].value)
+        self.assert_nothing_rendered_in_button_bar()
+        self.table.insert.assert_called_once_with(
+            {
+                "rollno": "24/CS-01",
+                "name": "José O'Brien",
+                "dept": "CSE (AI & ML)",
+                "contact_no": "+91 98765 43210",
+                "mailid": "jose.obrien+lab@example.invalid",
+            }
+        )
+
+        self.table.insert.return_value.execute.side_effect = APIError(
+            {"message": "duplicate key value", "code": "23505"}
+        )
+        self.click("Insert")
+        self.assertIn("already exists", self.app.error[0].value)
+        self.assert_nothing_rendered_in_button_bar()
+
     def test_search_and_clear(self):
-        row = dict(rollno="TEST1", name="Example", dept="IT", contact_no="000", mailid="test@example.invalid")
-        self.table.select.return_value.eq.return_value.execute.return_value = SimpleNamespace(data=[row])
+        row = dict(
+            rollno="TEST1",
+            name="Example",
+            dept="IT",
+            contact_no="000",
+            mailid="test@example.invalid",
+        )
+        self.table.select.return_value.eq.return_value.execute.return_value = (
+            SimpleNamespace(data=[row])
+        )
         self.app.run()
         self.app.text_input(key="rollno").set_value("TEST1")
         self.click("Search")
         self.assertEqual(self.app.text_input(key="name").value, row["name"])
         self.assertEqual(self.app.selectbox(key="dept").value, "IT")
+        self.assertIn("Student found.", self.app.success[0].value)
+        self.assert_nothing_rendered_in_button_bar()
         self.click("Clear")
         self.assertEqual(self.app.text_input(key="rollno").value, "")
+
+    def test_search_preserves_unknown_department_and_update_keeps_it(self):
+        row = dict(
+            rollno="LEGACY1",
+            name="Legacy Student",
+            dept="BIO",
+            contact_no="9876543210",
+            mailid="legacy@example.invalid",
+        )
+        self.table.select.return_value.eq.return_value.execute.return_value = (
+            SimpleNamespace(data=[row])
+        )
+        self.table.update.return_value.eq.return_value.execute.return_value = (
+            SimpleNamespace(data=[row])
+        )
+        self.app.run()
+        self.app.text_input(key="rollno").set_value("LEGACY1")
+        self.click("Search")
+
+        self.assertEqual(self.app.selectbox(key="dept").value, "BIO")
+        self.assertIn("BIO", self.app.warning[0].value)
+        self.assertIn("preserved", self.app.warning[0].value)
+
+        # Updating preserves the unknown department instead of resetting to CSE.
+        self.app.text_input(key="contact_no").set_value("9123456789")
+        self.click("Update")
+        self.assertIn("Student updated successfully", self.app.success[0].value)
+        self.table.update.assert_called_once_with(
+            {
+                "name": "Legacy Student",
+                "dept": "BIO",
+                "contact_no": "9123456789",
+                "mailid": "legacy@example.invalid",
+            }
+        )
+
+        # Inserting a brand-new record still requires a standard department.
+        self.app.text_input(key="rollno").set_value("NEW1")
+        self.click("Insert")
+        self.assertIn("valid department", self.app.warning[0].value)
+        self.table.insert.assert_not_called()
+
+    def test_search_empty_department_warns_and_defaults(self):
+        row = dict(
+            rollno="EMPTYDEPT",
+            name="Student Name",
+            dept=None,
+            contact_no="9876543210",
+            mailid="student@example.invalid",
+        )
+        self.table.select.return_value.eq.return_value.execute.return_value = (
+            SimpleNamespace(data=[row])
+        )
+        self.app.run()
+        self.app.text_input(key="rollno").set_value("EMPTYDEPT")
+        self.click("Search")
+        self.assertEqual(self.app.selectbox(key="dept").value, "CSE")
+        self.assertIn("empty in the database", self.app.warning[0].value)
+
+    def test_update_validation_and_not_found(self):
+        self.table.update.return_value.eq.return_value.execute.return_value = (
+            SimpleNamespace(data=[])
+        )
+        self.app.run()
+        self.click("Update")
+        self.assertIn("Please enter Roll No", self.app.warning[0].value)
+
+        self.fill_form(mailid="bad-email")
+        self.click("Update")
+        self.assertIn("valid email address", self.app.warning[0].value)
+        self.table.update.assert_not_called()
+
+        self.fill_form()
+        self.click("Update")
+        self.assertIn("Roll Number not found", self.app.error[0].value)
+        self.assert_nothing_rendered_in_button_bar()
+
+    def test_delete_two_step_cancel_and_confirm(self):
+        self.table.delete.return_value.eq.return_value.execute.return_value = (
+            SimpleNamespace(data=[{"rollno": "TEST1"}])
+        )
+        self.app.run()
+        self.app.text_input(key="rollno").set_value("TEST1")
+        self.click("Delete")
+
+        self.table.delete.assert_not_called()
+        self.assertIn("Confirm deletion of Roll No 'TEST1'", self.app.warning[0].value)
+        self.assert_nothing_rendered_in_button_bar()
+        self.click("Cancel")
+        self.table.delete.assert_not_called()
+        self.assertIn("Deletion cancelled", self.app.info[0].value)
+        self.assertFalse(any(b.label == "Confirm Delete" for b in self.app.button))
+
+        self.click("Delete")
+        self.click("Confirm Delete")
+        self.table.delete.assert_called_once()
+        self.table.delete.return_value.eq.assert_called_with("rollno", "TEST1")
+        self.assertEqual(self.app.text_input(key="rollno").value, "")
+        self.assertIn("Student deleted", self.app.success[0].value)
+        self.assertFalse(any(b.label == "Confirm Delete" for b in self.app.button))
+        self.assert_nothing_rendered_in_button_bar()
+
+    def test_delete_prompt_clears_when_rollno_changes_or_form_cleared(self):
+        self.app.run()
+        self.app.text_input(key="rollno").set_value("TEST1")
+        self.click("Delete")
+        self.assertTrue(any(b.label == "Confirm Delete" for b in self.app.button))
+
+        # Editing Roll No invalidates the pending confirmation before deletion.
+        self.app.text_input(key="rollno").set_value("TEST2").run()
+        self.assertFalse(any(b.label == "Confirm Delete" for b in self.app.button))
+        self.table.delete.assert_not_called()
+
+        # Clicking Clear also cancels a pending confirmation.
+        self.click("Delete")
+        self.assertTrue(any(b.label == "Confirm Delete" for b in self.app.button))
+        self.click("Clear")
+        self.assertFalse(any(b.label == "Confirm Delete" for b in self.app.button))
+        self.table.delete.assert_not_called()
+
+        # Changing Roll No and clicking Confirm Delete in the same batch refuses to delete.
+        self.app.text_input(key="rollno").set_value("TEST1")
+        self.click("Delete")
+        self.app.text_input(key="rollno").set_value("TEST2")
+        self.click("Confirm Delete")
+        self.assertIn("Roll No changed", self.app.info[0].value)
+        self.assertFalse(any(b.label == "Confirm Delete" for b in self.app.button))
+        self.table.delete.assert_not_called()
+
+    def test_delete_not_found_and_error_clear_confirmation(self):
+        self.table.delete.return_value.eq.return_value.execute.return_value = (
+            SimpleNamespace(data=[])
+        )
+        self.app.run()
+        self.app.text_input(key="rollno").set_value("MISSING")
+        self.click("Delete")
+        self.click("Confirm Delete")
+        self.assertIn("Roll Number not found", self.app.error[0].value)
+        self.assertFalse(any(b.label == "Confirm Delete" for b in self.app.button))
+
+        self.table.delete.return_value.eq.return_value.execute.side_effect = (
+            RuntimeError("network down")
+        )
+        self.click("Delete")
+        self.click("Confirm Delete")
+        self.assertIn("Delete failed: network down", self.app.error[0].value)
+        self.assertFalse(any(b.label == "Confirm Delete" for b in self.app.button))
+
+    def test_view_all_renders_full_width_below_button_bar_without_deprecation(self):
+        rows = [
+            dict(
+                rollno="22CS001",
+                name="Alice",
+                dept="CSE",
+                contact_no="9876543210",
+                mailid="alice@example.invalid",
+            )
+        ]
+        self.table.select.return_value.order.return_value.execute.return_value = (
+            SimpleNamespace(data=rows)
+        )
+        self.app.run()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            self.click("View All")
+
+        self.assertEqual(len(self.app.dataframe), 1)
+        self.assertEqual(self.app.dataframe[0].value.to_dict("records"), rows)
+        self.assert_nothing_rendered_in_button_bar()
+        self.assertFalse(
+            any("use_container_width" in str(w.message) for w in caught),
+            f"Unexpected use_container_width warning: {caught}",
+        )
+
+        self.table.select.return_value.order.return_value.execute.return_value = (
+            SimpleNamespace(data=[])
+        )
+        self.click("View All")
+        self.assertFalse(self.app.dataframe)
+        self.assertIn("No records found", self.app.warning[0].value)
+        self.assert_nothing_rendered_in_button_bar()
