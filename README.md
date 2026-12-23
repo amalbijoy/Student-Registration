@@ -1,6 +1,6 @@
 # Student Registration
 
-A Streamlit form for a database lab. Search by roll number, insert, update or delete a record, view all records or clear the form. The app uses Supabase for storage.
+A Streamlit form for a database lab. Search by roll number, insert, update or delete a record (with two-step delete confirmation), view all records or clear the form. The app validates Roll No, name, contact number, and email format, preserves non-standard department values loaded from the database on search/update, and uses Supabase for storage.
 
 ## Local setup
 
