@@ -43,6 +43,32 @@ def get_supabase_client(url: str, key: str):
     return create_client(url, key)
 
 
+def fetch_all_students(client) -> list[dict]:
+    """Read ordered pages even when the server caps responses below our page size."""
+    page_size = 500
+    records = []
+    seen_rollnos = set()
+    total = None
+    while total is None or len(records) < total:
+        start = len(records)
+        table = client.table("students")
+        query = table.select("*", count="exact") if start == 0 else table.select("*")
+        page = query.order("rollno").range(start, start + page_size - 1).execute()
+        if start == 0:
+            total = getattr(page, "count", None)
+        if not page.data:
+            if total is not None and start < total:
+                raise RuntimeError("Student list ended early. Please try again.")
+            break
+        # Offset pagination can repeat a row when the table changes mid-read.
+        for row in page.data:
+            if row["rollno"] in seen_rollnos:
+                raise RuntimeError("Student list changed during loading. Please try again.")
+            seen_rollnos.add(row["rollno"])
+            records.append(row)
+    return records
+
+
 def to_field_str(value) -> str:
     return "" if value is None else str(value)
 
@@ -428,15 +454,9 @@ with col5:
     if st.button("View All"):
         st.session_state.pop("confirm_delete_rollno", None)
         try:
-            response = (
-                supabase.table("students")
-                .select("*")
-                .order("rollno")
-                .execute()
-            )
-
-            if response.data:
-                view_records = response.data
+            records = fetch_all_students(supabase)
+            if records:
+                view_records = records
             else:
                 feedback = ("warning", "No records found.")
         except Exception as e:

@@ -3,7 +3,7 @@ import unittest
 import warnings
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import streamlit as st
 from postgrest.exceptions import APIError
@@ -314,6 +314,40 @@ class RegistrationTests(unittest.TestCase):
         self.assertIn("Delete failed: network down", self.app.error[0].value)
         self.assertFalse(any(b.label == "Confirm Delete" for b in self.app.button))
 
+    def test_view_all_follows_server_capped_pages_in_roll_number_order(self):
+        rows = [{"rollno": f"CS0{i}"} for i in range(5)]
+        query = self.table.select.return_value.order.return_value
+        query.range.return_value.execute.side_effect = [
+            SimpleNamespace(data=rows[:2], count=5),
+            SimpleNamespace(data=rows[2:4], count=None),
+            SimpleNamespace(data=rows[4:], count=None),
+        ]
+        self.app.run()
+        self.click("View All")
+        self.assertEqual(self.app.dataframe[0].value.to_dict("records"), rows)
+        self.assertEqual(self.app.caption[0].value, "Showing 5 record(s).")
+        self.assertEqual(query.range.call_args_list, [call(0, 499), call(2, 501), call(4, 503)])
+
+    def test_view_all_stops_on_repeated_pages_without_a_total(self):
+        page = self.table.select.return_value.order.return_value.range.return_value
+        page.execute.return_value = SimpleNamespace(data=[{"rollno": "CS01"}], count=None)
+        self.app.run()
+        self.click("View All")
+        self.assertEqual(page.execute.call_count, 2)
+        self.assertFalse(self.app.dataframe)
+        self.assertIn("View failed", self.app.error[0].value)
+
+    def test_view_all_does_not_present_an_incomplete_result(self):
+        page = self.table.select.return_value.order.return_value.range.return_value
+        page.execute.side_effect = [
+            SimpleNamespace(data=[{"rollno": "CS01"}], count=2),
+            SimpleNamespace(data=[], count=None),
+        ]
+        self.app.run()
+        self.click("View All")
+        self.assertFalse(self.app.dataframe)
+        self.assertIn("View failed", self.app.error[0].value)
+
     def test_view_all_renders_full_width_below_button_bar_without_deprecation(self):
         rows = [
             dict(
@@ -324,9 +358,8 @@ class RegistrationTests(unittest.TestCase):
                 mailid="alice@example.invalid",
             )
         ]
-        self.table.select.return_value.order.return_value.execute.return_value = (
-            SimpleNamespace(data=rows)
-        )
+        page = self.table.select.return_value.order.return_value.range.return_value
+        page.execute.return_value = SimpleNamespace(data=rows, count=1)
         self.app.run()
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
@@ -340,9 +373,7 @@ class RegistrationTests(unittest.TestCase):
             f"Unexpected use_container_width warning: {caught}",
         )
 
-        self.table.select.return_value.order.return_value.execute.return_value = (
-            SimpleNamespace(data=[])
-        )
+        page.execute.return_value = SimpleNamespace(data=[], count=0)
         self.click("View All")
         self.assertFalse(self.app.dataframe)
         self.assertIn("No records found", self.app.warning[0].value)
