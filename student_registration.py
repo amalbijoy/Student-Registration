@@ -20,7 +20,9 @@ DEPARTMENTS = [
 ]
 
 ROLLNO_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9/_.-]{0,49}")
-CONTACT_ALLOWED_PATTERN = re.compile(r"\+?[\d\s()-]+")
+CONTACT_ALLOWED_PATTERN = re.compile(
+    r"\+?(?:(?:[0-9]+[ -]?)?\([0-9]+\)[ -]?)?[0-9]+(?:[ -][0-9]+)*"
+)
 EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
 TLD_PATTERN = re.compile(r"[A-Za-z]{2,}")
 
@@ -183,7 +185,14 @@ def format_validation_warning(errors: list[str]) -> str:
     return "Please fix the following issues:\n" + "\n".join(f"- {e}" for e in errors)
 
 
+def check_form_owner(rollno, errors):
+    # No key means manual entry. A failed lookup leaves the draft unbound.
+    if st.session_state.get("_form_rollno", rollno) != rollno:
+        errors.append("Search for this Roll No again or use Clear to start a new form.")
+
+
 def clear_fields():
+    st.session_state.pop("_form_rollno", None)
     st.session_state.rollno = ""
     st.session_state.name = ""
     st.session_state.dept = DEPARTMENTS[0]
@@ -213,6 +222,7 @@ def confirm_delete(client, rollno: str):
             .execute()
         )
         if response.data:
+            st.session_state.pop("_form_rollno", None)
             queue_field_updates(
                 {
                     "rollno": "",
@@ -303,6 +313,7 @@ col1, col2, col3, col4, col5, col6 = st.columns(6)
 with col1:
     if st.button("Search"):
         st.session_state.pop("confirm_delete_rollno", None)
+        st.session_state["_form_rollno"] = None
         rollno = st.session_state.rollno.strip()
         if not rollno:
             feedback = ("warning", "Please enter Roll No.")
@@ -315,7 +326,7 @@ with col1:
                     .eq("rollno", rollno)
                     .execute()
                 )
-                if response.data:
+                if response.data and to_field_str(response.data[0].get("rollno")).strip() == rollno:
                     found_student = response.data[0]
                 else:
                     feedback = ("error", "Student not found.")
@@ -323,6 +334,7 @@ with col1:
                 feedback = ("error", f"Search failed: {e}")
 
             if found_student is not None:
+                st.session_state["_form_rollno"] = rollno
                 raw_dept = to_field_str(found_student.get("dept")).strip()
                 if raw_dept:
                     dept = raw_dept
@@ -375,6 +387,7 @@ with col2:
             DEPARTMENTS,
             require_valid_rollno=True,
         )
+        check_form_owner(rollno, errors)
         if errors:
             feedback = ("warning", format_validation_warning(errors))
         else:
@@ -414,6 +427,7 @@ with col3:
             dept_options,
             require_valid_rollno=False,
         )
+        check_form_owner(rollno, errors)
         if errors:
             feedback = ("warning", format_validation_warning(errors))
         else:

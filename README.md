@@ -2,6 +2,8 @@
 
 A Streamlit form for a database lab. Search by roll number, insert, update or delete a record (with two-step delete confirmation), view all records or clear the form. The app validates Roll No, name, contact number, and email format, preserves non-standard department values loaded from the database on search/update, and uses Supabase for storage.
 
+After a search, edits belong to the roll number that was loaded. If a lookup fails or the roll number changes, search again before saving. Use **Clear** to discard the draft and start a new entry. Contact numbers can include a leading plus, one parenthesized area code, and single spaces or hyphens between groups of digits.
+
 ## Local setup
 
 Use a dedicated test project and fictional data. The app has no login screen. Restrict database access with policies appropriate for your test environment before using it.

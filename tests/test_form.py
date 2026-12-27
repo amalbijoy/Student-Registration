@@ -101,6 +101,9 @@ class RegistrationTests(unittest.TestCase):
             (dict(name="Alice123"), "Name must be"),
             (dict(name="12345"), "Name must be"),
             (dict(contact_no="12345"), "valid Contact Number"),
+            (dict(contact_no="((((5551234"), "valid Contact Number"),
+            (dict(contact_no="1---2()34567"), "valid Contact Number"),
+            (dict(contact_no="5551234-"), "valid Contact Number"),
             (dict(contact_no="98765abc10"), "valid Contact Number"),
             (dict(contact_no="1234567890123456"), "valid Contact Number"),
             (dict(mailid="not-an-email"), "valid email address"),
@@ -166,6 +169,45 @@ class RegistrationTests(unittest.TestCase):
         self.assert_nothing_rendered_in_button_bar()
         self.click("Clear")
         self.assertEqual(self.app.text_input(key="rollno").value, "")
+
+    def test_search_draft_cannot_be_applied_to_another_student(self):
+        first = dict(rollno="S1", name="Alex", dept="IT", contact_no="(555) 123-4567",
+                     mailid="alex@example.test")
+        second = dict(first, rollno="S2", name="Robin", contact_no="+1 (555) 123-4567")
+        self.table.select.return_value.eq.return_value.execute.side_effect = [
+            SimpleNamespace(data=[first]), OSError("offline"), SimpleNamespace(data=[]),
+            SimpleNamespace(data=[first]), SimpleNamespace(data=[second]),
+        ]
+        self.table.update.return_value.eq.return_value.execute.return_value = SimpleNamespace(data=[second])
+        self.app.run()
+        self.app.text_input(key="rollno").set_value("S1")
+        self.click("Search")
+        self.app.text_input(key="rollno").set_value("S2")
+        self.click("Update")
+        self.table.update.assert_not_called()
+        for _ in range(3):
+            self.click("Search")
+            self.click("Update")
+            self.assertIn("Search for this Roll No", self.app.warning[0].value)
+            self.click("Insert")
+            self.table.insert.assert_not_called()
+            self.table.update.assert_not_called()
+        self.click("Search")
+        self.click("Update")
+        self.table.update.return_value.eq.assert_called_once_with("rollno", "S2")
+        self.assertEqual(self.table.update.call_args.args[0]["name"], "Robin")
+
+    def test_clear_after_a_failed_lookup_restores_manual_entry(self):
+        self.table.select.return_value.eq.return_value.execute.side_effect = OSError("offline")
+        self.app.run()
+        self.fill_form()
+        self.click("Search")
+        self.click("Update")
+        self.table.update.assert_not_called()
+        self.click("Clear")
+        self.fill_form()
+        self.click("Insert")
+        self.table.insert.assert_called_once()
 
     def test_search_preserves_unknown_department_and_update_keeps_it(self):
         row = dict(
