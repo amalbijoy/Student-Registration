@@ -191,12 +191,22 @@ def check_form_owner(rollno, errors):
         errors.append("Search for this Roll No again or use Clear to start a new form.")
 
 
+def student_fields(row):
+    # Keep NULLs and whitespace exactly as returned by the database.
+    return {key: row.get(key) for key in ("name", "dept", "contact_no", "mailid")}
+
+
 def remember_student(rollno, row):
     st.session_state["_form_rollno"] = rollno
-    # Save raw values, including NULLs, before any display defaults or trimming.
-    st.session_state["_original"] = {
-        key: row.get(key) for key in ("name", "dept", "contact_no", "mailid")
-    }
+    st.session_state["_original"] = student_fields(row)
+
+
+def match_original(query, rollno, original):
+    # Filter the write itself so an intervening change cannot slip past a read.
+    query = query.eq("rollno", rollno)
+    for key, value in original.items():
+        query = query.is_(key, "null") if value is None else query.eq(key, value)
+    return query
 
 
 def update_student(client, rollno, data):
@@ -211,11 +221,7 @@ def update_student(client, rollno, data):
         if original != data:
             return "warning", "Review the current record below. Click Update again to replace it."
 
-    # Match the original fields in the UPDATE itself so a concurrent write
-    # between reading the row and saving it cannot be silently overwritten.
-    query = client.table("students").update(data).eq("rollno", rollno)
-    for key, value in original.items():
-        query = query.is_(key, "null") if value is None else query.eq(key, value)
+    query = match_original(client.table("students").update(data), rollno, original)
     if not query.execute().data:
         return "error", (
             "The student record changed or is unavailable. Your edits are still here. "
@@ -233,29 +239,45 @@ def clear_fields():
     st.session_state.dept = DEPARTMENTS[0]
     st.session_state.contact_no = ""
     st.session_state.mailid = ""
-    st.session_state.pop("confirm_delete_rollno", None)
+    st.session_state.pop("_pending_delete", None)
 
 
 def cancel_delete():
-    st.session_state.pop("confirm_delete_rollno", None)
+    st.session_state.pop("_pending_delete", None)
     st.session_state["_flash_message"] = ("info", "Deletion cancelled.")
 
 
+def request_delete(client, rollno):
+    st.session_state.pop("_pending_delete", None)
+    if not rollno:
+        return "warning", "Please enter Roll No."
+    try:
+        rows = client.table("students").select("*").eq("rollno", rollno).execute().data
+    except Exception as e:
+        return "error", f"Cannot load student for deletion: {e}"
+    if not rows or len(rows) != 1 or rows[0].get("rollno") != rollno:
+        return "error", "Roll Number not found."
+    original = student_fields(rows[0])
+    if (st.session_state.get("_form_rollno") == rollno
+            and st.session_state.get("_original") != original):
+        return "error", "The student record changed. Search again before deleting."
+    # With a generated identity, even a reinsert with identical details is distinct.
+    if "registration_id" in rows[0]:
+        original["registration_id"] = rows[0]["registration_id"]
+    st.session_state["_pending_delete"] = (rollno, original)
+
+
 def confirm_delete(client, rollno: str):
-    pending_rollno = st.session_state.pop("confirm_delete_rollno", None)
-    if pending_rollno != rollno or st.session_state.rollno.strip() != rollno:
+    pending = st.session_state.pop("_pending_delete", None)
+    if not pending or pending[0] != rollno or st.session_state.rollno.strip() != rollno:
         st.session_state["_flash_message"] = (
             "info",
             "Deletion cancelled because Roll No changed.",
         )
         return
     try:
-        response = (
-            client.table("students")
-            .delete()
-            .eq("rollno", rollno)
-            .execute()
-        )
+        query = match_original(client.table("students").delete(), rollno, pending[1])
+        response = query.execute()
         if response.data:
             st.session_state.pop("_form_rollno", None)
             st.session_state.pop("_original", None)
@@ -273,7 +295,7 @@ def confirm_delete(client, rollno: str):
         else:
             st.session_state["_flash_message"] = (
                 "error",
-                "Roll Number not found.",
+                "The student record changed or is unavailable. Search again before deleting.",
             )
     except Exception as e:
         st.session_state["_flash_message"] = ("error", f"Delete failed: {e}")
@@ -348,7 +370,7 @@ col1, col2, col3, col4, col5, col6 = st.columns(6)
 # Search
 with col1:
     if st.button("Search"):
-        st.session_state.pop("confirm_delete_rollno", None)
+        st.session_state.pop("_pending_delete", None)
         st.session_state["_form_rollno"] = None
         st.session_state.pop("_original", None)
         rollno = st.session_state.rollno.strip()
@@ -408,7 +430,7 @@ with col1:
 # Insert
 with col2:
     if st.button("Insert"):
-        st.session_state.pop("confirm_delete_rollno", None)
+        st.session_state.pop("_pending_delete", None)
         rollno = st.session_state.rollno.strip()
         name = st.session_state.name.strip()
         dept = to_field_str(st.session_state.dept).strip()
@@ -449,7 +471,7 @@ with col2:
 # Update
 with col3:
     if st.button("Update"):
-        st.session_state.pop("confirm_delete_rollno", None)
+        st.session_state.pop("_pending_delete", None)
         rollno = st.session_state.rollno.strip()
         name = st.session_state.name.strip()
         dept = to_field_str(st.session_state.dept).strip()
@@ -486,17 +508,12 @@ with col3:
 # Delete (step 1: request confirmation)
 with col4:
     if st.button("Delete"):
-        rollno = st.session_state.rollno.strip()
-        if not rollno:
-            st.session_state.pop("confirm_delete_rollno", None)
-            feedback = ("warning", "Please enter Roll No.")
-        else:
-            st.session_state["confirm_delete_rollno"] = rollno
+        feedback = request_delete(supabase, st.session_state.rollno.strip())
 
 # View All
 with col5:
     if st.button("View All"):
-        st.session_state.pop("confirm_delete_rollno", None)
+        st.session_state.pop("_pending_delete", None)
         try:
             records = fetch_all_students(supabase)
             if records:
@@ -512,23 +529,24 @@ with col6:
 
 # ---------------- Full-width Confirmation, Feedback & Records ----------------
 current_rollno = st.session_state.rollno.strip()
-pending_delete = st.session_state.get("confirm_delete_rollno")
-if pending_delete and pending_delete != current_rollno:
-    st.session_state.pop("confirm_delete_rollno", None)
+pending_delete = st.session_state.get("_pending_delete")
+if pending_delete and pending_delete[0] != current_rollno:
+    st.session_state.pop("_pending_delete", None)
     pending_delete = None
 
 # Delete (step 2: confirm or cancel)
 if pending_delete:
     st.warning(
-        f"Confirm deletion of Roll No '{pending_delete}'? This action cannot be undone."
+        f"Confirm deletion of Roll No '{current_rollno}'? This action cannot be undone."
     )
+    st.dataframe([student_fields(pending_delete[1])], width="stretch", hide_index=True)
     confirm_col, cancel_col, _ = st.columns([1, 1, 4])
     with confirm_col:
         st.button(
             "Confirm Delete",
             type="primary",
             on_click=confirm_delete,
-            args=(supabase, pending_delete),
+            args=(supabase, current_rollno),
         )
     with cancel_col:
         st.button("Cancel", on_click=cancel_delete)
