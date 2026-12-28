@@ -191,8 +191,43 @@ def check_form_owner(rollno, errors):
         errors.append("Search for this Roll No again or use Clear to start a new form.")
 
 
+def remember_student(rollno, row):
+    st.session_state["_form_rollno"] = rollno
+    # Save raw values, including NULLs, before any display defaults or trimming.
+    st.session_state["_original"] = {
+        key: row.get(key) for key in ("name", "dept", "contact_no", "mailid")
+    }
+
+
+def update_student(client, rollno, data):
+    original = st.session_state.get("_original")
+    if original is None:
+        # A manually typed form has no version to compare against yet.
+        rows = client.table("students").select("*").eq("rollno", rollno).execute().data
+        if not rows or rows[0].get("rollno") != rollno:
+            return "error", "Roll Number not found."
+        remember_student(rollno, rows[0])
+        original = st.session_state["_original"]
+        if original != data:
+            return "warning", "Review the current record below. Click Update again to replace it."
+
+    # Match the original fields in the UPDATE itself so a concurrent write
+    # between reading the row and saving it cannot be silently overwritten.
+    query = client.table("students").update(data).eq("rollno", rollno)
+    for key, value in original.items():
+        query = query.is_(key, "null") if value is None else query.eq(key, value)
+    if not query.execute().data:
+        return "error", (
+            "The student record changed or is unavailable. Your edits are still here. "
+            "Copy any edits you need, then Search again to reload the record."
+        )
+    remember_student(rollno, data)
+    return "success", "Student updated successfully."
+
+
 def clear_fields():
     st.session_state.pop("_form_rollno", None)
+    st.session_state.pop("_original", None)
     st.session_state.rollno = ""
     st.session_state.name = ""
     st.session_state.dept = DEPARTMENTS[0]
@@ -223,6 +258,7 @@ def confirm_delete(client, rollno: str):
         )
         if response.data:
             st.session_state.pop("_form_rollno", None)
+            st.session_state.pop("_original", None)
             queue_field_updates(
                 {
                     "rollno": "",
@@ -314,6 +350,7 @@ with col1:
     if st.button("Search"):
         st.session_state.pop("confirm_delete_rollno", None)
         st.session_state["_form_rollno"] = None
+        st.session_state.pop("_original", None)
         rollno = st.session_state.rollno.strip()
         if not rollno:
             feedback = ("warning", "Please enter Roll No.")
@@ -334,7 +371,7 @@ with col1:
                 feedback = ("error", f"Search failed: {e}")
 
             if found_student is not None:
-                st.session_state["_form_rollno"] = rollno
+                remember_student(rollno, found_student)
                 raw_dept = to_field_str(found_student.get("dept")).strip()
                 if raw_dept:
                     dept = raw_dept
@@ -401,7 +438,7 @@ with col2:
 
             try:
                 supabase.table("students").insert(data).execute()
-                st.session_state["_form_rollno"] = rollno
+                remember_student(rollno, data)
                 feedback = ("success", "Student inserted successfully.")
             except Exception as e:
                 if getattr(e, "code", None) == "23505":
@@ -440,18 +477,9 @@ with col3:
             }
 
             try:
-                response = (
-                    supabase.table("students")
-                    .update(data)
-                    .eq("rollno", rollno)
-                    .execute()
-                )
-
-                if response.data:
-                    st.session_state["_form_rollno"] = rollno
-                    feedback = ("success", "Student updated successfully.")
-                else:
-                    feedback = ("error", "Roll Number not found.")
+                feedback = update_student(supabase, rollno, data)
+                if feedback[0] == "warning":
+                    view_records = [{"rollno": rollno, **st.session_state["_original"]}]
             except Exception as e:
                 feedback = ("error", f"Update failed: {e}")
 

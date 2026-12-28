@@ -20,6 +20,9 @@ class RegistrationTests(unittest.TestCase):
         self.client = client.start()
         self.addCleanup(client.stop)
         self.table = self.client.return_value.table.return_value
+        filters = self.table.update.return_value.eq.return_value
+        filters.eq.return_value = filters
+        filters.is_.return_value = filters
         self.app = AppTest.from_file(APP, default_timeout=15)
         self.app.secrets["SUPABASE_URL"] = "https://example.invalid"
         self.app.secrets["SUPABASE_KEY"] = "test-placeholder"
@@ -150,6 +153,10 @@ class RegistrationTests(unittest.TestCase):
         self.assert_nothing_rendered_in_button_bar()
 
     def test_manual_saves_bind_the_draft_until_search_or_clear(self):
+        self.table.select.return_value.eq.return_value.execute.return_value = SimpleNamespace(
+            data=[dict(rollno="S1", name="Alex", dept="CSE", contact_no="+91 98765 43210",
+                       mailid="alice@example.invalid")]
+        )
         self.table.update.return_value.eq.return_value.execute.return_value = SimpleNamespace(
             data=[{"rollno": "S1"}]
         )
@@ -176,6 +183,70 @@ class RegistrationTests(unittest.TestCase):
         self.fill_form(rollno="S2", name="Robin")
         self.click("Insert")
         self.assertEqual(self.table.insert.call_args.args[0]["rollno"], "S2")
+
+    def test_concurrent_edit_refuses_the_write_and_keeps_the_draft(self):
+        row = dict(rollno="S1", name="Alex", dept="IT", contact_no="9001112233",
+                   mailid="alex@example.test")
+        self.table.select.return_value.eq.return_value.execute.side_effect = (
+            lambda: SimpleNamespace(data=[dict(row)])
+        )
+
+        def update(data):
+            filters = {}
+            def eq(key, value):
+                filters[key] = value
+                return query
+            def execute():
+                if any(row[key] != value for key, value in filters.items()):
+                    return SimpleNamespace(data=[])
+                row.update(data)
+                return SimpleNamespace(data=[dict(row)])
+            query = SimpleNamespace(eq=eq, execute=execute)
+            return query
+
+        self.table.update.side_effect = update
+        self.app.run()
+        self.app.text_input(key="rollno").set_value("S1")
+        self.click("Search")
+        row["contact_no"] = "9335551234"
+        self.app.text_input(key="mailid").set_value("new@example.test")
+        for _ in range(2):
+            self.click("Update")
+            self.assertEqual(row["contact_no"], "9335551234")
+            self.assertEqual(row["mailid"], "alex@example.test")
+            self.assertIn("changed", self.app.error[0].value)
+            self.assertEqual(self.app.text_input(key="mailid").value, "new@example.test")
+        self.click("Search")
+        for email in ("new@example.test", "another@example.test"):
+            self.app.text_input(key="mailid").set_value(email)
+            self.click("Update")
+            self.assertTrue(self.app.success)
+            self.assertEqual(row["mailid"], email)
+            self.assertEqual(row["contact_no"], "9335551234")
+
+    def test_manual_update_reviews_current_values_before_replacing_them(self):
+        row = dict(rollno="22CS001", name="Alex", dept=None, contact_no="9001112233",
+                   mailid="alex@example.test")
+        self.table.select.return_value.eq.return_value.execute.return_value = SimpleNamespace(data=[row])
+        self.app.run()
+        self.fill_form()
+        self.click("Update")
+        self.table.update.assert_not_called()
+        self.assertIn("Review", self.app.warning[0].value)
+        self.click("Update")
+        query = self.table.update.return_value.eq.return_value
+        query.is_.assert_called_once_with("dept", "null")
+        query.eq.assert_any_call("contact_no", "9001112233")
+        query.execute.assert_called_once()
+
+    def test_insert_snapshot_guards_the_next_update(self):
+        self.app.run()
+        self.fill_form()
+        self.click("Insert")
+        self.app.text_input(key="name").set_value("Robin")
+        self.click("Update")
+        query = self.table.update.return_value.eq.return_value
+        query.eq.assert_any_call("name", "Alice O'Brien")
 
     def test_search_and_clear(self):
         row = dict(
@@ -296,6 +367,7 @@ class RegistrationTests(unittest.TestCase):
         self.assertIn("empty in the database", self.app.warning[0].value)
 
     def test_update_validation_and_not_found(self):
+        self.table.select.return_value.eq.return_value.execute.return_value = SimpleNamespace(data=[])
         self.table.update.return_value.eq.return_value.execute.return_value = (
             SimpleNamespace(data=[])
         )
