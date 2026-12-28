@@ -20,9 +20,10 @@ class RegistrationTests(unittest.TestCase):
         self.client = client.start()
         self.addCleanup(client.stop)
         self.table = self.client.return_value.table.return_value
-        filters = self.table.update.return_value.eq.return_value
-        filters.eq.return_value = filters
-        filters.is_.return_value = filters
+        for action in (self.table.update, self.table.delete):
+            filters = action.return_value.eq.return_value
+            filters.eq.return_value = filters
+            filters.is_.return_value = filters
         self.app = AppTest.from_file(APP, default_timeout=15)
         self.app.secrets["SUPABASE_URL"] = "https://example.invalid"
         self.app.secrets["SUPABASE_KEY"] = "test-placeholder"
@@ -385,7 +386,13 @@ class RegistrationTests(unittest.TestCase):
         self.assertIn("Roll Number not found", self.app.error[0].value)
         self.assert_nothing_rendered_in_button_bar()
 
+    def mock_delete_selection(self, *rollnos):
+        self.table.select.return_value.eq.return_value.execute.side_effect = [
+            SimpleNamespace(data=[{"rollno": rollno, "name": "Alex"}]) for rollno in rollnos
+        ]
+
     def test_delete_two_step_cancel_and_confirm(self):
+        self.mock_delete_selection("TEST1", "TEST1")
         self.table.delete.return_value.eq.return_value.execute.return_value = (
             SimpleNamespace(data=[{"rollno": "TEST1"}])
         )
@@ -411,6 +418,7 @@ class RegistrationTests(unittest.TestCase):
         self.assert_nothing_rendered_in_button_bar()
 
     def test_delete_prompt_clears_when_rollno_changes_or_form_cleared(self):
+        self.mock_delete_selection("TEST1", "TEST2", "TEST1")
         self.app.run()
         self.app.text_input(key="rollno").set_value("TEST1")
         self.click("Delete")
@@ -437,7 +445,56 @@ class RegistrationTests(unittest.TestCase):
         self.assertFalse(any(b.label == "Confirm Delete" for b in self.app.button))
         self.table.delete.assert_not_called()
 
+    def test_delete_conflict_keeps_replacement_and_draft(self):
+        row = dict(rollno="TEST1", name="Alex ", dept=None, contact_no="1234567",
+                   mailid="alex@example.test", registration_id=8)
+        self.table.select.return_value.eq.return_value.execute.return_value = SimpleNamespace(data=[row])
+        query = self.table.delete.return_value.eq.return_value
+        query.execute.return_value = SimpleNamespace(data=[])
+        self.app.run()
+        self.fill_form(rollno="TEST1", name="Draft")
+        self.click("Delete")
+        self.assertEqual(self.app.dataframe[0].value.loc[0, "name"], "Alex ")
+        row.update(name="Riya", registration_id=9)
+        self.click("Confirm Delete")
+        self.table.delete.return_value.eq.assert_called_once_with("rollno", "TEST1")
+        self.assertEqual(query.eq.call_args_list, [
+            call("name", "Alex "), call("contact_no", "1234567"),
+            call("mailid", "alex@example.test"), call("registration_id", 8),
+        ])
+        query.is_.assert_called_once_with("dept", "null")
+        query.execute.assert_called_once()
+        self.assertIn("changed", self.app.error[0].value)
+        self.assertEqual(self.app.text_input(key="name").value, "Draft")
+        self.assertFalse(any(b.label == "Confirm Delete" for b in self.app.button))
+
+    def test_delete_rejects_changed_search_results_before_confirmation(self):
+        self.table.select.return_value.eq.return_value.execute.side_effect = [
+            SimpleNamespace(data=[dict(rollno="TEST1", name=name)]) for name in ("Alex", "Riya")
+        ]
+        self.app.run()
+        self.app.text_input(key="rollno").set_value("TEST1")
+        self.click("Search")
+        self.click("Delete")
+        self.assertIn("changed", self.app.error[0].value)
+        self.assertFalse(any(b.label == "Confirm Delete" for b in self.app.button))
+        self.table.delete.assert_not_called()
+
+    def test_delete_requires_a_successful_lookup(self):
+        self.table.select.return_value.eq.return_value.execute.side_effect = [
+            SimpleNamespace(data=[]), SimpleNamespace(data=[dict(rollno="OTHER")]),
+            RuntimeError("network down"),
+        ]
+        self.app.run()
+        self.app.text_input(key="rollno").set_value("TEST1")
+        for error in ("not found", "not found", "network down"):
+            self.click("Delete")
+            self.assertIn(error, self.app.error[0].value)
+            self.assertFalse(any(b.label == "Confirm Delete" for b in self.app.button))
+        self.table.delete.assert_not_called()
+
     def test_delete_not_found_and_error_clear_confirmation(self):
+        self.mock_delete_selection("MISSING", "MISSING")
         self.table.delete.return_value.eq.return_value.execute.return_value = (
             SimpleNamespace(data=[])
         )
@@ -445,7 +502,7 @@ class RegistrationTests(unittest.TestCase):
         self.app.text_input(key="rollno").set_value("MISSING")
         self.click("Delete")
         self.click("Confirm Delete")
-        self.assertIn("Roll Number not found", self.app.error[0].value)
+        self.assertIn("changed or is unavailable", self.app.error[0].value)
         self.assertFalse(any(b.label == "Confirm Delete" for b in self.app.button))
 
         self.table.delete.return_value.eq.return_value.execute.side_effect = (
