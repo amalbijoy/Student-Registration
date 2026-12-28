@@ -4,6 +4,8 @@ A Streamlit form for a database lab. Search by roll number, insert, update or de
 
 After a successful search, insert or update, edits belong to that roll number. To switch students, use **Search** to load another record or **Clear** to start a fresh entry. If a lookup fails, retry it or clear the form before saving. Contact numbers can include a leading plus, one parenthesized area code, and single spaces or hyphens between groups of digits.
 
+An update checks the original name, department, phone and email in the same database operation. If someone else changed the record, the form keeps your draft. Copy the edits you want to retain before searching again. When updating a manually entered record without a prior search, review the existing values and click **Update** again if they differ. The check works with the existing text columns.
+
 ## Local setup
 
 Use a dedicated test project and fictional data. The app has no login screen. Restrict database access with policies appropriate for your test environment before using it.
