@@ -186,7 +186,7 @@ def format_validation_warning(errors: list[str]) -> str:
 
 
 def check_form_owner(rollno, errors):
-    # No key means manual entry. A failed lookup leaves the draft unbound.
+    # Only a fresh manual draft can be saved under an arbitrary roll number.
     if st.session_state.get("_form_rollno", rollno) != rollno:
         errors.append("Search for this Roll No again or use Clear to start a new form.")
 
@@ -401,6 +401,7 @@ with col2:
 
             try:
                 supabase.table("students").insert(data).execute()
+                st.session_state["_form_rollno"] = rollno
                 feedback = ("success", "Student inserted successfully.")
             except Exception as e:
                 if getattr(e, "code", None) == "23505":
@@ -447,6 +448,7 @@ with col3:
                 )
 
                 if response.data:
+                    st.session_state["_form_rollno"] = rollno
                     feedback = ("success", "Student updated successfully.")
                 else:
                     feedback = ("error", "Roll Number not found.")

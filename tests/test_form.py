@@ -149,6 +149,34 @@ class RegistrationTests(unittest.TestCase):
         self.assertIn("already exists", self.app.error[0].value)
         self.assert_nothing_rendered_in_button_bar()
 
+    def test_manual_saves_bind_the_draft_until_search_or_clear(self):
+        self.table.update.return_value.eq.return_value.execute.return_value = SimpleNamespace(
+            data=[{"rollno": "S1"}]
+        )
+        self.app.run()
+        for operation in ("Insert", "Update"):
+            with self.subTest(operation=operation):
+                self.click("Clear")
+                self.fill_form(rollno=" S1 ", name="Alex")
+                self.click(operation)
+                self.assertTrue(self.app.success)
+                self.table.reset_mock()
+                self.app.text_input(key="rollno").set_value("S2")
+                for button in ("Update", "Insert"):
+                    self.click(button)
+                    self.assertIn("Search for this Roll No", self.app.warning[0].value)
+                self.table.update.assert_not_called()
+                self.table.insert.assert_not_called()
+                self.assertEqual(self.app.text_input(key="name").value, "Alex")
+
+                self.app.text_input(key="rollno").set_value("S1")
+                self.click("Update")
+                self.table.update.return_value.eq.assert_called_once_with("rollno", "S1")
+        self.click("Clear")
+        self.fill_form(rollno="S2", name="Robin")
+        self.click("Insert")
+        self.assertEqual(self.table.insert.call_args.args[0]["rollno"], "S2")
+
     def test_search_and_clear(self):
         row = dict(
             rollno="TEST1",
