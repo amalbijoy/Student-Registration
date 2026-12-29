@@ -459,9 +459,21 @@ with col2:
             }
 
             try:
-                supabase.table("students").insert(data).execute()
-                remember_student(rollno, data)
-                feedback = ("success", "Student inserted successfully.")
+                rows = supabase.table("students").insert(data).execute().data
+                if (isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict)
+                        and all(rows[0].get(key) == value for key, value in data.items())):
+                    remember_student(rollno, rows[0])
+                    feedback = ("success", "Student inserted successfully.")
+                else:
+                    # The write might have committed. Keep the draft but do not
+                    # treat it as a saved record or blindly retry the insert.
+                    st.session_state["_form_rollno"] = None
+                    st.session_state.pop("_original", None)
+                    feedback = (
+                        "warning",
+                        "Could not confirm the insert. Your draft is still here. "
+                        "Copy any edits you need, then Search for this Roll No before retrying.",
+                    )
             except Exception as e:
                 if getattr(e, "code", None) == "23505":
                     feedback = ("error", "A student with this Roll No already exists.")
