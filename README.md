@@ -6,6 +6,8 @@ After a successful search, insert or update, edits belong to that roll number. T
 
 **Insert** confirms the save only when the database returns one matching student. If confirmation is missing, the write may still have succeeded. The form keeps your draft and pauses further saves. Copy your edits and search for that roll number before retrying.
 
+A blank department stays unassigned when you edit other fields. To assign one, select it explicitly. Names can include straight or typographic apostrophes.
+
 An update checks the original name, department, phone and email in the same database operation. If someone else changed the record, the form keeps your draft. Copy the edits you want to retain before searching again. When updating a manually entered record without a prior search, review the existing values and click **Update** again if they differ. The check works with the existing text columns.
 
 **Delete** loads the current record for review. **Confirm Delete** checks the roll number and all four displayed fields in the deletion itself. If the record changes or disappears, the form keeps your draft and asks you to search again.
@@ -25,7 +27,7 @@ To distinguish even a deleted and reinserted row with identical details, include
 alter table public.students add column registration_id bigint generated always as identity unique;
 ```
 
-The form automatically includes this identity in the delete condition when present. With only the five original columns, two records with identical values are indistinguishable.
+The form automatically includes this identity in update and delete conditions when present. With only the five original columns, two records with identical values are indistinguishable.
 
 ## Tests
 

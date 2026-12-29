@@ -92,7 +92,7 @@ def validate_name(name: str) -> str | None:
     if len(name) > 100:
         return "Name must be 100 characters or fewer."
     if not unicodedata.category(name[0]).startswith("L") or any(
-        not (unicodedata.category(ch)[0] in ("L", "M") or ch in " .'-")
+        not (unicodedata.category(ch)[0] in ("L", "M") or ch in " .'’-")
         for ch in name
     ):
         return (
@@ -152,7 +152,7 @@ def validate_student_fields(
     else:
         if not rollno:
             return ["Please enter Roll No."]
-        if not all([name, dept, contact_no, mailid]):
+        if not all([name, contact_no, mailid]) or (not dept and "" not in allowed_departments):
             return ["Please fill all fields."]
 
     errors = []
@@ -196,9 +196,17 @@ def student_fields(row):
     return {key: row.get(key) for key in ("name", "dept", "contact_no", "mailid")}
 
 
+def student_snapshot(row):
+    original = student_fields(row)
+    # A reinsert can have identical text fields but a different identity.
+    if "registration_id" in row:
+        original["registration_id"] = row["registration_id"]
+    return original
+
+
 def remember_student(rollno, row):
     st.session_state["_form_rollno"] = rollno
-    st.session_state["_original"] = student_fields(row)
+    st.session_state["_original"] = student_snapshot(row)
 
 
 def match_original(query, rollno, original):
@@ -218,7 +226,7 @@ def update_student(client, rollno, data):
             return "error", "Roll Number not found."
         remember_student(rollno, rows[0])
         original = st.session_state["_original"]
-        if original != data:
+        if student_fields(original) != data:
             return "warning", "Review the current record below. Click Update again to replace it."
 
     query = match_original(client.table("students").update(data), rollno, original)
@@ -227,7 +235,7 @@ def update_student(client, rollno, data):
             "The student record changed or is unavailable. Your edits are still here. "
             "Copy any edits you need, then Search again to reload the record."
         )
-    remember_student(rollno, data)
+    remember_student(rollno, {**original, **data})
     return "success", "Student updated successfully."
 
 
@@ -257,13 +265,10 @@ def request_delete(client, rollno):
         return "error", f"Cannot load student for deletion: {e}"
     if not rows or len(rows) != 1 or rows[0].get("rollno") != rollno:
         return "error", "Roll Number not found."
-    original = student_fields(rows[0])
+    original = student_snapshot(rows[0])
     if (st.session_state.get("_form_rollno") == rollno
             and st.session_state.get("_original") != original):
         return "error", "The student record changed. Search again before deleting."
-    # With a generated identity, even a reinsert with identical details is distinct.
-    if "registration_id" in rows[0]:
-        original["registration_id"] = rows[0]["registration_id"]
     st.session_state["_pending_delete"] = (rollno, original)
 
 
@@ -349,6 +354,9 @@ if pending_fields:
 # Preserve non-standard department values loaded from the database
 current_dept = to_field_str(st.session_state.dept).strip()
 dept_options = list(DEPARTMENTS)
+original_student = st.session_state.get("_original")
+if original_student is not None and not to_field_str(original_student["dept"]).strip():
+    dept_options.append("")
 if current_dept and current_dept not in dept_options:
     dept_options.append(current_dept)
 
@@ -357,7 +365,7 @@ st.title("DBMS-B1 Student Registration Form")
 
 st.text_input("Roll No", key="rollno")
 st.text_input("Name", key="name")
-st.selectbox("Department", dept_options, key="dept")
+st.selectbox("Department", dept_options, key="dept", format_func=lambda value: value or "Unassigned")
 st.text_input("Contact Number", key="contact_no")
 st.text_input("Email", key="mailid")
 
@@ -407,11 +415,11 @@ with col1:
                         level = "success"
                         message = "Student found."
                 else:
-                    dept = DEPARTMENTS[0]
+                    dept = ""
                     level = "warning"
                     message = (
-                        "Student found. Department was empty in the database and "
-                        f"defaulted to '{DEPARTMENTS[0]}'."
+                        "Student found. Department was empty in the database. "
+                        "Leave it unassigned or select a department."
                     )
 
                 queue_field_updates(
@@ -510,6 +518,9 @@ with col3:
                 "mailid": mailid,
             }
 
+            if not dept:
+                # Keep NULL, an empty string or legacy whitespace exactly as stored.
+                data.pop("dept")
             try:
                 feedback = update_student(supabase, rollno, data)
                 if feedback[0] == "warning":

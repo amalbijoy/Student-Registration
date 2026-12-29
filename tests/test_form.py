@@ -382,7 +382,7 @@ class RegistrationTests(unittest.TestCase):
         self.assertIn("valid department", self.app.warning[0].value)
         self.table.insert.assert_not_called()
 
-    def test_search_empty_department_warns_and_defaults(self):
+    def test_search_empty_department_preserves_null_until_selected(self):
         row = dict(
             rollno="EMPTYDEPT",
             name="Student Name",
@@ -396,8 +396,54 @@ class RegistrationTests(unittest.TestCase):
         self.app.run()
         self.app.text_input(key="rollno").set_value("EMPTYDEPT")
         self.click("Search")
-        self.assertEqual(self.app.selectbox(key="dept").value, "CSE")
+        self.assertEqual(self.app.selectbox(key="dept").value, "")
         self.assertIn("empty in the database", self.app.warning[0].value)
+        self.app.text_input(key="mailid").set_value("new@example.test")
+        self.click("Update")
+        self.assertTrue(self.app.success)
+        self.assertNotIn("dept", self.table.update.call_args.args[0])
+        self.app.selectbox(key="dept").set_value("CSE")
+        self.click("Update")
+        self.assertTrue(self.app.success)
+        self.assertEqual(self.table.update.call_args.args[0]["dept"], "CSE")
+        query = self.table.update.return_value.eq.return_value
+        self.assertEqual(query.is_.call_args_list, [call("dept", "null")] * 2)
+
+    def test_generated_identity_is_checked_after_search_and_successful_update(self):
+        row = dict(rollno="S1", name="Alex", dept="IT", contact_no="9001112233",
+                   mailid="alex@example.test", registration_id=7)
+        self.table.select.return_value.eq.return_value.execute.return_value = SimpleNamespace(data=[row])
+        query = self.table.update.return_value.eq.return_value
+        query.execute.side_effect = [SimpleNamespace(data=[row]), SimpleNamespace(data=[])]
+        self.app.run()
+        self.app.text_input(key="rollno").set_value("S1")
+        self.click("Search")
+        self.app.text_input(key="mailid").set_value("first@example.test")
+        self.click("Update")
+        self.assertTrue(self.app.success)
+        row.update(mailid="first@example.test", registration_id=8)
+        self.app.text_input(key="mailid").set_value("second@example.test")
+        self.click("Update")
+        self.assertIn("changed", self.app.error[0].value)
+        self.assertEqual(query.eq.call_args_list.count(call("registration_id", 7)), 2)
+        self.assertNotIn("registration_id", self.table.update.call_args.args[0])
+        self.assertEqual(self.app.text_input(key="mailid").value, "second@example.test")
+        self.click("Delete")
+        self.assertIn("changed", self.app.error[0].value)
+
+    def test_typographic_apostrophe_and_inserted_identity_survive_update(self):
+        row = dict(rollno="22CS001", name="O’Connor", dept="CSE", contact_no="+91 98765 43210",
+                   mailid="alice@example.invalid", registration_id=42)
+        self.table.insert.return_value.execute.return_value = SimpleNamespace(data=[row])
+        self.app.run()
+        self.fill_form(name="O’Connor")
+        self.click("Insert")
+        self.assertTrue(self.app.success)
+        self.app.text_input(key="name").set_value("A. O’Connor")
+        self.click("Update")
+        self.assertTrue(self.app.success)
+        self.table.update.return_value.eq.return_value.eq.assert_any_call("registration_id", 42)
+        self.assertEqual(self.table.update.call_args.args[0]["name"], "A. O’Connor")
 
     def test_update_validation_and_not_found(self):
         self.table.select.return_value.eq.return_value.execute.return_value = SimpleNamespace(data=[])
