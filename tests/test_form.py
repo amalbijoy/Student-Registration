@@ -124,7 +124,11 @@ class RegistrationTests(unittest.TestCase):
         self.table.insert.assert_not_called()
 
     def test_insert_valid_student_and_duplicate_key_error(self):
-        self.table.insert.return_value.execute.return_value = SimpleNamespace(data=[{}])
+        self.table.insert.return_value.execute.return_value = SimpleNamespace(data=[{
+            "rollno": "24/CS-01", "name": "José O'Brien", "dept": "CSE (AI & ML)",
+            "contact_no": "+91 98765 43210", "mailid": "jose.obrien+lab@example.invalid",
+            "registration_id": 8,
+        }])
         self.app.run()
         self.fill_form(
             rollno=" 24/CS-01 ",
@@ -153,7 +157,31 @@ class RegistrationTests(unittest.TestCase):
         self.assertIn("already exists", self.app.error[0].value)
         self.assert_nothing_rendered_in_button_bar()
 
+    def test_unconfirmed_insert_preserves_draft_and_blocks_blind_retries(self):
+        self.app.run()
+        for rows in ([], None, [{}], [{"rollno": "OTHER"}], [{"rollno": "22CS001"}],
+                     [{"rollno": "22CS001"}, {"rollno": "OTHER"}]):
+            with self.subTest(rows=rows):
+                self.click("Clear")
+                self.fill_form()
+                self.table.insert.reset_mock()
+                self.table.insert.return_value.execute.return_value = SimpleNamespace(data=rows)
+                self.click("Insert")
+                self.assertFalse(self.app.success)
+                self.assertIn("Could not confirm", self.app.warning[0].value)
+                self.assertEqual(self.app.text_input(key="name").value, "Alice O'Brien")
+                self.assertEqual(self.app.text_input(key="rollno").value, "22CS001")
+                self.click("Insert")
+                self.click("Update")
+                self.assertIn("Search", self.app.warning[0].value)
+                self.table.insert.assert_called_once()
+                self.table.update.assert_not_called()
+
     def test_manual_saves_bind_the_draft_until_search_or_clear(self):
+        self.table.insert.return_value.execute.return_value = SimpleNamespace(
+            data=[dict(rollno="S1", name="Alex", dept="CSE", contact_no="+91 98765 43210",
+                       mailid="alice@example.invalid")]
+        )
         self.table.select.return_value.eq.return_value.execute.return_value = SimpleNamespace(
             data=[dict(rollno="S1", name="Alex", dept="CSE", contact_no="+91 98765 43210",
                        mailid="alice@example.invalid")]
@@ -241,6 +269,10 @@ class RegistrationTests(unittest.TestCase):
         query.execute.assert_called_once()
 
     def test_insert_snapshot_guards_the_next_update(self):
+        self.table.insert.return_value.execute.return_value = SimpleNamespace(
+            data=[dict(rollno="22CS001", name="Alice O'Brien", dept="CSE",
+                       contact_no="+91 98765 43210", mailid="alice@example.invalid")]
+        )
         self.app.run()
         self.fill_form()
         self.click("Insert")
